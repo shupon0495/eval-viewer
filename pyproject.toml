@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eval-viewer"
+version = "0.1.0"
+description = "Local Gradio app for inspecting robosuite and LIBERO evaluation results with pluggable local/SSH data sources."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "gradio>=4.44.0",
+    "pandas>=2.1.0",
+    "plotly>=5.22.0",
+]
+
+[project.optional-dependencies]
+ssh = [
+    "paramiko>=3.4.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+eval-viewer = "eval_viewer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["eval_viewer*"]

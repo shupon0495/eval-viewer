@@ -1,0 +1,24 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# Tests & caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Generated sample data & local eval outputs
+sample_data/
+*.mp4
+*.gif
+*.tar.zst
+*.zip
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
