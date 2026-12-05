@@ -24,6 +24,7 @@ from eval_viewer.datasource.base import DataSource, FileEntry
 from eval_viewer.models import BenchmarkType, EpisodeRecord, EvalRun
 from eval_viewer.parsers.detection import (
     IMAGE_EXTENSIONS,
+    TEXT_VIEWABLE_EXTENSIONS,
     VIDEO_EXTENSIONS,
     detect_benchmark,
     detect_libero_suite,
@@ -246,12 +247,13 @@ def parse_capx_task_dir(
         if cands:
             chosen_cand, child_entries = _select_canonical_trial_dir(ds, cands, expected_task_succ)
 
-        # Collect media, code, and summary paths inside the canonical trial directory
+        # Collect media, code, summary, and extra viewable text/JSON files inside the canonical trial dir
         turn_videos: list[str] = []
         combined_video: str | None = None
         feedback_images: list[str] = []
         code_path: str | None = None
         summary_path: str | None = None
+        extra_files: list[str] = []
 
         for ce in child_entries:
             if ce.is_dir:
@@ -266,6 +268,8 @@ def parse_capx_task_dir(
                 code_path = ce.path
             elif ce.name == "summary.txt":
                 summary_path = ce.path
+            elif ce.suffix in TEXT_VIEWABLE_EXTENSIONS:
+                extra_files.append(ce.path)
 
         ordered_videos = ([combined_video] if combined_video else []) + sorted(turn_videos)
         main_video = ordered_videos[0] if ordered_videos else None
@@ -341,6 +345,7 @@ def parse_capx_task_dir(
                 feedback_images=sorted(feedback_images),
                 code_path=code_path,
                 summary_path=summary_path,
+                extra_files=sorted(extra_files),
                 regenerations=regenerations,
                 duration_s=duration_s,
                 source_file=source_file,

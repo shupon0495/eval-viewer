@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 import threading
 from dataclasses import dataclass, field, replace
@@ -19,9 +20,81 @@ from eval_viewer.analytics import (
     make_task_comparison_chart,
     make_task_heatmap,
 )
-from eval_viewer.datasource import DataSource, LocalDataSource, SSHConfig, SSHDataSource
+from eval_viewer.datasource import DataSource, FileEntry, LocalDataSource, SSHConfig, SSHDataSource
 from eval_viewer.models import EvalRun
 from eval_viewer.parsers import discover_runs, find_unextracted_archives
+from eval_viewer.parsers.detection import TEXT_VIEWABLE_EXTENSIONS
+
+FILE_DISPLAY_COLS = ["Path", "Directory", "Ext", "Size"]
+MAX_PREVIEW_BYTES = 512_000
+
+EXT_GROUPS: dict[str, set[str]] = {
+    ".json / .jsonl": {".json", ".jsonl"},
+    ".log / .txt": {".log", ".txt"},
+    ".yaml / .yml": {".yaml", ".yml"},
+    ".sh / .py": {".sh", ".py"},
+    "その他 (.csv / .md 等)": {".csv", ".md", ".toml", ".html", ".xml", ".cfg", ".ini"},
+}
+
+
+def _format_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+
+def _code_language_for(rel_path: str) -> str | None:
+    ext = posixpath.splitext(rel_path)[1].lower()
+    return {
+        ".json": "json",
+        ".jsonl": "json",
+        ".py": "python",
+        ".sh": "shell",
+        ".yaml": "yaml",
+        ".yml": "yaml",
+        ".html": "html",
+        ".md": "markdown",
+    }.get(ext)
+
+
+def _read_file_preview(ds: DataSource, rel_path: str) -> tuple[str, str | None]:
+    """Read a text/JSON file safely with head+tail truncation for large logs and JSON pretty-printing."""
+    lang = _code_language_for(rel_path)
+    raw = ds.read_bytes(rel_path)
+    if len(raw) > MAX_PREVIEW_BYTES:
+        half = 200_000
+        head_txt = raw[:half].decode("utf-8", errors="replace")
+        tail_txt = raw[-half:].decode("utf-8", errors="replace")
+        banner = (
+            f"\n\n... [ファイルサイズ {_format_size(len(raw))} のため先頭 200 KB と末尾 200 KB を抜粋表示] ...\n\n"
+        )
+        return head_txt + banner + tail_txt, None
+
+    text = raw.decode("utf-8", errors="replace")
+    if rel_path.lower().endswith(".json"):
+        try:
+            parsed = json.loads(text)
+            text = json.dumps(parsed, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+    return text, lang
+
+
+def _build_files_df(entries: list[FileEntry]) -> pd.DataFrame:
+    rows: list[dict[str, object]] = []
+    for e in sorted(entries, key=lambda item: (item.path.count("/"), item.path)):
+        parent = posixpath.dirname(e.path) or "(root)"
+        rows.append(
+            {
+                "Path": e.path,
+                "Directory": parent,
+                "Ext": e.suffix,
+                "Size": _format_size(e.size),
+            }
+        )
+    return pd.DataFrame(rows, columns=FILE_DISPLAY_COLS)
 
 EPISODE_DISPLAY_COLS = [
     "Run",
@@ -65,6 +138,10 @@ class _ViewerController:
     )
     filtered_episodes_df: pd.DataFrame = field(
         default_factory=lambda: pd.DataFrame(columns=EPISODE_DISPLAY_COLS)
+    )
+    files_df: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=FILE_DISPLAY_COLS))
+    filtered_files_df: pd.DataFrame = field(
+        default_factory=lambda: pd.DataFrame(columns=FILE_DISPLAY_COLS)
     )
 
     def request_cancel(self) -> str:
@@ -113,10 +190,19 @@ class _ViewerController:
         self.archives = archives
         self.episodes_df = build_episodes_df(self.runs)
         self.filtered_episodes_df = self.episodes_df.head(200).copy()
+        try:
+            viewable = [
+                e for e in ds.walk("") if not e.is_dir and e.suffix in TEXT_VIEWABLE_EXTENSIONS
+            ]
+        except Exception:
+            viewable = []
+        self.files_df = _build_files_df(viewable)
+        self.filtered_files_df = self.files_df.head(200).copy()
         total_eps = sum(r.total_episodes for r in self.runs)
         msg = (
             f"読み込み完了: `{ds.root_display}` — "
-            f"**{len(self.runs)} Runs** / **{total_eps} Episodes**"
+            f"**{len(self.runs)} Runs** / **{total_eps} Episodes** / "
+            f"**{len(self.files_df)} テキスト・JSONファイル**"
         )
         if self.archives:
             shown = ", ".join(f"`{a}`" for a in self.archives[:5])
@@ -268,6 +354,54 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
                 err_msg = f"\n\n> 動画の読み込みに失敗しました: `{exc}`"
         return video_update, gif_update, err_msg
 
+    def _filter_files(dir_filter: str, ext_group: str, query: str, max_rows: str):
+        df = ctrl.files_df
+        if df.empty:
+            ctrl.filtered_files_df = df
+            return df[FILE_DISPLAY_COLS], "0 件のファイル"
+
+        mask = pd.Series(True, index=df.index)
+        if dir_filter and dir_filter != "All":
+            if dir_filter == "(root)":
+                mask &= df["Directory"] == "(root)"
+            else:
+                mask &= (df["Directory"] == dir_filter) | df["Directory"].str.startswith(
+                    dir_filter + "/", na=False
+                )
+        if ext_group and ext_group != "All":
+            exts = EXT_GROUPS.get(ext_group, set())
+            if exts:
+                mask &= df["Ext"].isin(exts)
+        if query and query.strip():
+            q = query.strip().lower()
+            mask &= df["Path"].str.lower().str.contains(q, na=False)
+
+        filtered = df[mask].copy()
+        total_matched = len(filtered)
+        if max_rows and max_rows != "All":
+            filtered = filtered.head(int(max_rows))
+        filtered = filtered.reset_index(drop=True)
+        ctrl.filtered_files_df = filtered
+        label = f"**{len(filtered)} / {total_matched} 件を表示中**（行をクリックすると内容を表示します）"
+        return filtered[FILE_DISPLAY_COLS], label
+
+    def _collect_file_dir_choices() -> list[str]:
+        if ctrl.files_df.empty:
+            return ["All"]
+        dirs = ctrl.files_df["Directory"].dropna().unique().tolist()
+        top_dirs: set[str] = set()
+        for d in dirs:
+            if d == "(root)":
+                top_dirs.add("(root)")
+            else:
+                top_dirs.add(d.split("/")[0])
+        ordered = ["All"]
+        if "(root)" in top_dirs:
+            ordered.append("(root)")
+            top_dirs.discard("(root)")
+        ordered.extend(sorted(top_dirs))
+        return ordered
+
     def _after_load(status_msg: str):
         all_runs = [r.run_id for r in ctrl.runs]
         suites = ["All"] + _collect_unique_suites(ctrl.runs)
@@ -276,20 +410,23 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             if not ctrl.episodes_df.empty
             else []
         )
-        raw_run_default = all_runs[0] if all_runs else None
-        raw_files = ctrl.runs[0].raw_files[:200] if ctrl.runs else []
-        raw_file_default = raw_files[0] if raw_files else None
-        raw_content = ""
-        if raw_file_default and ctrl.datasource is not None:
-            try:
-                raw_content = ctrl.datasource.read_text(raw_file_default)
-            except Exception as exc:
-                raw_content = f"読み込みエラー: {exc}"
 
         kpi, run_df, fig_bar, fig_task, fig_heat, pivot_df = _compute_overview("All", "All", [])
         ep_table, ep_count_md = _filter_episodes(
             "All", "All", "All", "All", "All", "デフォルト順", "200", ""
         )
+        file_dirs = _collect_file_dir_choices()
+        files_table_df, files_count_md = _filter_files("All", "All", "", "200")
+        first_file_info = "上の表からファイルをクリックすると内容が表示されます。"
+        first_file_content = ""
+        first_file_lang = None
+        if not ctrl.filtered_files_df.empty and ctrl.datasource is not None:
+            first_path = str(ctrl.filtered_files_df.iloc[0]["Path"])
+            first_file_info = f"### `{first_path}`"
+            try:
+                first_file_content, first_file_lang = _read_file_preview(ctrl.datasource, first_path)
+            except Exception as exc:
+                first_file_content = f"読み込みエラー: {exc}"
 
         return (
             status_msg,
@@ -306,9 +443,11 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             gr.update(choices=tasks, value="All"),
             ep_table,
             ep_count_md,
-            gr.update(choices=all_runs, value=raw_run_default),
-            gr.update(choices=raw_files, value=raw_file_default),
-            raw_content,
+            gr.update(choices=file_dirs, value="All"),
+            files_table_df,
+            files_count_md,
+            first_file_info,
+            gr.update(value=first_file_content, language=first_file_lang),
         )
 
     def _load_local(local_path: str):
@@ -356,6 +495,8 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             "# code.py はありません",
             "summary.txt はありません",
             [],
+            gr.update(choices=[], value=None),
+            gr.update(value="このエピソードにはその他のテキスト/JSONファイルがありません", language=None),
         )
         if evt.index is None or ctrl.filtered_episodes_df.empty:
             return empty_ret
@@ -438,6 +579,16 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             "turn_videos": ep.turn_videos,
             "metadata": ep.metadata,
         }
+        extra_choices = [(posixpath.basename(p), p) for p in ep.extra_files]
+        first_extra = ep.extra_files[0] if ep.extra_files else None
+        extra_text = "このエピソードにはその他のテキスト/JSONファイルがありません"
+        extra_lang = None
+        if first_extra and ctrl.datasource is not None:
+            try:
+                extra_text, extra_lang = _read_file_preview(ctrl.datasource, first_extra)
+            except Exception as exc:
+                extra_text = f"読み込みエラー: {exc}"
+
         return (
             vid_selector_update,
             video_update,
@@ -447,6 +598,8 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             code_text,
             summary_text,
             gallery_items,
+            gr.update(choices=extra_choices, value=first_extra),
+            gr.update(value=extra_text, language=extra_lang),
         )
 
     def _on_turn_video_change(selected_vid: str):
@@ -455,27 +608,27 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
         video_update, gif_update, _ = _render_media_path(selected_vid)
         return video_update, gif_update
 
-    def _on_raw_run_change(run_id: str):
-        run_obj = next((r for r in ctrl.runs if r.run_id == run_id), None)
-        if run_obj is None or not run_obj.raw_files:
-            return gr.update(choices=[], value=None), ""
-        capped = run_obj.raw_files[:200]
-        first_file = capped[0]
-        content = ""
-        if ctrl.datasource is not None:
-            try:
-                content = ctrl.datasource.read_text(first_file)
-            except Exception as exc:
-                content = f"読み込みエラー: {exc}"
-        return gr.update(choices=capped, value=first_file), content
-
-    def _on_raw_file_change(file_path: str):
+    def _on_ep_extra_file_change(file_path: str):
         if not file_path or ctrl.datasource is None:
-            return ""
+            return gr.update(value="", language=None)
         try:
-            return ctrl.datasource.read_text(file_path)
+            text, lang = _read_file_preview(ctrl.datasource, file_path)
+            return gr.update(value=text, language=lang)
         except Exception as exc:
-            return f"読み込みエラー: {exc}"
+            return gr.update(value=f"読み込みエラー: {exc}", language=None)
+
+    def _on_select_raw_file(evt: gr.SelectData):
+        if evt.index is None or ctrl.filtered_files_df.empty or ctrl.datasource is None:
+            return "ファイルを選択してください。", gr.update(value="", language=None)
+        row_idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else int(evt.index)
+        if row_idx < 0 or row_idx >= len(ctrl.filtered_files_df):
+            return "選択行が範囲外です。", gr.update(value="", language=None)
+        rel_path = str(ctrl.filtered_files_df.iloc[row_idx]["Path"])
+        try:
+            text, lang = _read_file_preview(ctrl.datasource, rel_path)
+            return f"### `{rel_path}`", gr.update(value=text, language=lang)
+        except Exception as exc:
+            return f"### `{rel_path}`", gr.update(value=f"読み込みエラー: {exc}", language=None)
 
     with gr.Blocks(title="robosuite & LIBERO Eval Viewer") as demo:
         gr.Markdown("# robosuite & LIBERO Eval Viewer")
@@ -675,31 +828,73 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
                                     columns=2,
                                     height="auto",
                                 )
+                            with gr.Tab("その他ファイル (trace等)"):
+                                ep_extra_file_dropdown = gr.Dropdown(
+                                    label="trial フォルダ内のファイル",
+                                    choices=[],
+                                    value=None,
+                                )
+                                ep_extra_file_view = gr.Code(
+                                    label="ファイル内容",
+                                    interactive=False,
+                                    lines=18,
+                                )
                             with gr.Tab("メタデータ (JSON)"):
                                 ep_meta_json = gr.JSON(label="Episode Metadata", value={})
 
-            with gr.Tab("生ファイル / ログ確認"):
-                init_raw_run = init_run_ids[0] if init_run_ids else None
-                init_raw_files = ctrl.runs[0].raw_files[:200] if ctrl.runs else []
-                init_raw_file = init_raw_files[0] if init_raw_files else None
+            with gr.Tab("ファイル / ログ閲覧"):
+                init_file_dirs = _collect_file_dir_choices()
+                init_files_df = (
+                    ctrl.filtered_files_df[FILE_DISPLAY_COLS]
+                    if not ctrl.filtered_files_df.empty
+                    else pd.DataFrame(columns=FILE_DISPLAY_COLS)
+                )
+                init_files_count = (
+                    f"**{len(ctrl.filtered_files_df)} / {len(ctrl.files_df)} 件を表示中**"
+                    "（行をクリックすると内容を表示します）"
+                )
+                init_raw_info = "上の表からファイルをクリックすると内容が表示されます。"
                 init_raw_text = ""
-                if init_raw_file and ctrl.datasource is not None:
+                init_raw_lang = None
+                if not ctrl.filtered_files_df.empty and ctrl.datasource is not None:
+                    first_p = str(ctrl.filtered_files_df.iloc[0]["Path"])
+                    init_raw_info = f"### `{first_p}`"
                     try:
-                        init_raw_text = ctrl.datasource.read_text(init_raw_file)
+                        init_raw_text, init_raw_lang = _read_file_preview(ctrl.datasource, first_p)
                     except Exception:
                         init_raw_text = ""
 
                 with gr.Row():
-                    raw_run_dropdown = gr.Dropdown(
-                        label="Run", choices=init_run_ids, value=init_raw_run
+                    file_dir_filter = gr.Dropdown(
+                        label="ディレクトリ",
+                        choices=init_file_dirs,
+                        value="All",
                     )
-                    raw_file_dropdown = gr.Dropdown(
-                        label="ファイル (最大200件表示)",
-                        choices=init_raw_files,
-                        value=init_raw_file,
+                    file_ext_filter = gr.Dropdown(
+                        label="拡張子",
+                        choices=["All", *EXT_GROUPS.keys()],
+                        value="All",
                     )
+                    file_limit_dropdown = gr.Dropdown(
+                        label="最大表示件数",
+                        choices=["100", "200", "500", "All"],
+                        value="200",
+                    )
+                    file_search_input = gr.Textbox(
+                        label="ファイル名・パス検索",
+                        placeholder="score.json / plan.json / trace.json / vllm 等",
+                    )
+
+                files_count_md = gr.Markdown(init_files_count)
+                files_table = gr.Dataframe(
+                    value=init_files_df,
+                    label="ルート配下の全ファイル一覧（ルート直下の score.json / plan.json / *.log が先頭に表示されます）",
+                    interactive=False,
+                )
+                raw_file_info_md = gr.Markdown(init_raw_info)
                 raw_file_viewer = gr.Code(
                     value=init_raw_text,
+                    language=init_raw_lang,
                     label="ファイル内容",
                     interactive=False,
                     lines=24,
@@ -721,8 +916,10 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             ep_task_filter,
             episodes_table,
             ep_count_md,
-            raw_run_dropdown,
-            raw_file_dropdown,
+            file_dir_filter,
+            files_table,
+            files_count_md,
+            raw_file_info_md,
             raw_file_viewer,
         ]
         local_load_evt = load_local_btn.click(
@@ -786,6 +983,8 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
                 ep_code_view,
                 ep_summary_view,
                 ep_gallery,
+                ep_extra_file_dropdown,
+                ep_extra_file_view,
             ],
         )
         ep_turn_video_dropdown.change(
@@ -793,17 +992,28 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             inputs=[ep_turn_video_dropdown],
             outputs=[ep_video, ep_gif],
         )
-
-        # Event wiring: Raw file inspector
-        raw_run_dropdown.change(
-            _on_raw_run_change,
-            inputs=[raw_run_dropdown],
-            outputs=[raw_file_dropdown, raw_file_viewer],
+        ep_extra_file_dropdown.change(
+            _on_ep_extra_file_change,
+            inputs=[ep_extra_file_dropdown],
+            outputs=[ep_extra_file_view],
         )
-        raw_file_dropdown.change(
-            _on_raw_file_change,
-            inputs=[raw_file_dropdown],
-            outputs=[raw_file_viewer],
+
+        # Event wiring: Full-root file & log browser
+        file_filter_inputs = [
+            file_dir_filter,
+            file_ext_filter,
+            file_search_input,
+            file_limit_dropdown,
+        ]
+        for comp in file_filter_inputs:
+            comp.change(
+                _filter_files,
+                inputs=file_filter_inputs,
+                outputs=[files_table, files_count_md],
+            )
+        files_table.select(
+            _on_select_raw_file,
+            outputs=[raw_file_info_md, raw_file_viewer],
         )
 
     return demo

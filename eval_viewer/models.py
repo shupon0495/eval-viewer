@@ -32,6 +32,7 @@ class EpisodeRecord:
     feedback_images: list[str] = field(default_factory=list)
     code_path: str | None = None
     summary_path: str | None = None
+    extra_files: list[str] = field(default_factory=list)
     regenerations: int | None = None
     duration_s: float | None = None
     source_file: str | None = None

@@ -54,6 +54,23 @@ ROBOSUITE_TASKS = {
 VIDEO_EXTENSIONS = {".mp4", ".gif", ".webm", ".mov"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 METRIC_EXTENSIONS = {".json", ".csv", ".txt", ".log"}
+TEXT_VIEWABLE_EXTENSIONS = {
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".txt",
+    ".log",
+    ".csv",
+    ".py",
+    ".sh",
+    ".md",
+    ".toml",
+    ".html",
+    ".xml",
+    ".cfg",
+    ".ini",
+}
 ARCHIVE_EXTENSIONS = {".zip", ".zst", ".gz", ".tar", ".tgz", ".bz2", ".xz"}
 
 
