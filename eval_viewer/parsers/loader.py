@@ -5,10 +5,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import posixpath
 import re
+import threading
+import time
 from pathlib import PurePosixPath
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from eval_viewer.datasource.base import DataSource
 from eval_viewer.models import BenchmarkType, EpisodeRecord, EvalRun, TaskSummary
@@ -24,7 +29,12 @@ from eval_viewer.parsers.base import (
     parse_int,
     parse_video_filename,
 )
-from eval_viewer.parsers.capx import is_capx_task_dir, merge_capx_runs, parse_capx_task_dir
+from eval_viewer.parsers.capx import (
+    collect_capx_metadata_paths,
+    is_capx_task_dir,
+    merge_capx_runs,
+    parse_capx_task_dir,
+)
 
 CONTAINER_DIR_NAMES = {"libero", "robosuite", "eval", "evals", "results", "runs", "benchmarks", "outputs"}
 MEDIA_SUBDIR_NAMES = {"videos", "rollouts", "media", "recordings"}
@@ -512,12 +522,22 @@ def _dir_looks_like_run_or_branch(ds: DataSource, rel_dir: str) -> bool:
     return False
 
 
-def _find_roots_and_capx_dirs(ds: DataSource, max_depth: int = 8) -> tuple[list[str], list[str]]:
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("ユーザーにより読み込みが停止されました。")
+
+
+def _find_roots_and_capx_dirs(
+    ds: DataSource,
+    max_depth: int = 8,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[str], list[str]]:
     """Recursively locate standard evaluation run roots and CaP-X task directories."""
     run_roots: list[str] = []
     capx_dirs: list[str] = []
 
     def _recurse(rel_dir: str, depth: int) -> None:
+        _check_cancelled(cancel_event)
         entries = ds.list_dir(rel_dir)
         if is_capx_task_dir(entries):
             capx_dirs.append(rel_dir)
@@ -652,20 +672,38 @@ def _load_single_run(ds: DataSource, run_root: str) -> EvalRun | None:
     return run
 
 
-def discover_runs(ds: DataSource) -> list[EvalRun]:
+def discover_runs(
+    ds: DataSource,
+    cancel_event: threading.Event | None = None,
+) -> list[EvalRun]:
     """Scan a DataSource and parse all discovered robosuite & LIBERO evaluation runs."""
-    run_roots, capx_dirs = _find_roots_and_capx_dirs(ds)
+    t0 = time.perf_counter()
+    run_roots, capx_dirs = _find_roots_and_capx_dirs(ds, cancel_event=cancel_event)
+    logger.info(
+        "Discovered %d standard run roots and %d CaP-X task dirs in %.2fs",
+        len(run_roots),
+        len(capx_dirs),
+        time.perf_counter() - t0,
+    )
     runs: list[EvalRun] = []
 
     if capx_dirs:
+        _check_cancelled(cancel_event)
+        meta_paths = collect_capx_metadata_paths(ds, capx_dirs)
+        _check_cancelled(cancel_event)
+        preloaded_texts = ds.read_texts_batch(meta_paths) if meta_paths else {}
         parsed_units = []
         for c_dir in capx_dirs:
-            model_name, bench, suite, episodes, raw_files = parse_capx_task_dir(ds, c_dir)
+            _check_cancelled(cancel_event)
+            model_name, bench, suite, episodes, raw_files = parse_capx_task_dir(
+                ds, c_dir, preloaded_texts=preloaded_texts
+            )
             if episodes or raw_files:
                 parsed_units.append((c_dir, model_name, bench, suite, episodes, raw_files))
         runs.extend(merge_capx_runs(parsed_units))
 
     for run_root in run_roots:
+        _check_cancelled(cancel_event)
         run = _load_single_run(ds, run_root)
         if run is not None:
             runs.append(run)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -55,6 +56,8 @@ class _ViewerController:
     """Holds the active DataSource and parsed EvalRuns for the local viewer."""
 
     datasource: DataSource | None = None
+    pending_datasource: DataSource | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
     runs: list[EvalRun] = field(default_factory=list)
     archives: list[str] = field(default_factory=list)
     episodes_df: pd.DataFrame = field(
@@ -64,15 +67,50 @@ class _ViewerController:
         default_factory=lambda: pd.DataFrame(columns=EPISODE_DISPLAY_COLS)
     )
 
+    def request_cancel(self) -> str:
+        """Signal any in-progress load to abort and close pending remote connections."""
+        self.cancel_event.set()
+        pending = self.pending_datasource
+        self.pending_datasource = None
+        if pending is not None:
+            try:
+                pending.close()
+            except Exception:
+                pass
+        return "⏹ 読み込みを停止しました。"
+
     def set_datasource(self, ds: DataSource) -> str:
-        if self.datasource is not None:
+        self.cancel_event.clear()
+        self.pending_datasource = ds
+        try:
+            runs = discover_runs(ds, cancel_event=self.cancel_event)
+            if self.cancel_event.is_set():
+                raise InterruptedError("ユーザーにより読み込みが停止されました。")
+            archives = find_unextracted_archives(ds)
+        except InterruptedError:
+            try:
+                ds.close()
+            except Exception:
+                pass
+            self.pending_datasource = None
+            return "⏹ 読み込みを停止しました。"
+        except Exception:
+            try:
+                ds.close()
+            except Exception:
+                pass
+            self.pending_datasource = None
+            raise
+
+        self.pending_datasource = None
+        if self.datasource is not None and self.datasource is not ds:
             try:
                 self.datasource.close()
             except Exception:
                 pass
         self.datasource = ds
-        self.runs = discover_runs(ds)
-        self.archives = find_unextracted_archives(ds)
+        self.runs = runs
+        self.archives = archives
         self.episodes_df = build_episodes_df(self.runs)
         self.filtered_episodes_df = self.episodes_df.head(200).copy()
         total_eps = sum(r.total_episodes for r in self.runs)
@@ -290,8 +328,10 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
         key_path: str,
         password: str,
     ):
-        if not host.strip() or not username.strip() or not remote_root.strip():
-            return _after_load("SSH接続には Host / Username / Remote Path が必要です。")
+        if not host.strip() or not remote_root.strip():
+            return _after_load(
+                "SSH接続には Host と Remote Directory が必要です（Username は ~/.ssh/config に定義済みなら省略可）。"
+            )
         try:
             cfg = SSHConfig(
                 host=host.strip(),
@@ -456,6 +496,7 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
                         scale=4,
                     )
                     load_local_btn = gr.Button("読み込み / 再スキャン", variant="primary", scale=1)
+                    stop_local_btn = gr.Button("読み込み停止", variant="stop", scale=1)
 
             with gr.Group(visible=False) as ssh_group:
                 gr.Markdown(
@@ -463,9 +504,15 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
                     "（`uv sync --extra ssh` が必要です）。"
                 )
                 with gr.Row():
-                    ssh_host = gr.Textbox(label="Host", placeholder="gpu-server.example.com")
+                    ssh_host = gr.Textbox(
+                        label="Host (または ~/.ssh/config のエイリアス)",
+                        placeholder="gpu-server.example.com",
+                    )
                     ssh_port = gr.Number(label="Port", value=22, precision=0)
-                    ssh_user = gr.Textbox(label="Username", placeholder="ubuntu")
+                    ssh_user = gr.Textbox(
+                        label="Username (~/.ssh/config 定義済みなら省略可)",
+                        placeholder="ubuntu",
+                    )
                 with gr.Row():
                     ssh_remote_path = gr.Textbox(
                         label="Remote Directory",
@@ -482,7 +529,9 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
                         type="password",
                         scale=1,
                     )
-                load_ssh_btn = gr.Button("SSH接続して読み込み", variant="primary")
+                with gr.Row():
+                    load_ssh_btn = gr.Button("SSH接続して読み込み", variant="primary", scale=3)
+                    stop_ssh_btn = gr.Button("読み込み停止", variant="stop", scale=1)
 
         def _toggle_source_mode(mode: str):
             return gr.update(visible=(mode == "Local")), gr.update(visible=(mode == "SSH (SFTP)"))
@@ -676,11 +725,23 @@ def create_app(initial_root: str | Path | None = None) -> gr.Blocks:
             raw_file_dropdown,
             raw_file_viewer,
         ]
-        load_local_btn.click(_load_local, inputs=[local_path_input], outputs=load_outputs)
-        load_ssh_btn.click(
+        local_load_evt = load_local_btn.click(
+            _load_local, inputs=[local_path_input], outputs=load_outputs
+        )
+        ssh_load_evt = load_ssh_btn.click(
             _load_ssh,
             inputs=[ssh_host, ssh_port, ssh_user, ssh_remote_path, ssh_key_path, ssh_password],
             outputs=load_outputs,
+        )
+        stop_local_btn.click(
+            ctrl.request_cancel,
+            outputs=[status_md],
+            cancels=[local_load_evt, ssh_load_evt],
+        )
+        stop_ssh_btn.click(
+            ctrl.request_cancel,
+            outputs=[status_md],
+            cancels=[local_load_evt, ssh_load_evt],
         )
 
         # Event wiring: Overview filters
