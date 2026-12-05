@@ -59,11 +59,18 @@ class _TrialDirCandidate:
     task_completed: int | None
 
 
-def _parse_summaries_model(ds: DataSource, summaries_path: str) -> str:
-    try:
-        text = ds.read_text(summaries_path)
-    except OSError:
-        return ""
+def _parse_summaries_model(
+    ds: DataSource,
+    summaries_path: str,
+    preloaded_texts: dict[str, str] | None = None,
+) -> str:
+    if preloaded_texts is not None and summaries_path in preloaded_texts:
+        text = preloaded_texts[summaries_path]
+    else:
+        try:
+            text = ds.read_text(summaries_path)
+        except OSError:
+            return ""
     for line in text.splitlines():
         if line.lower().startswith("model:"):
             return line.split(":", 1)[1].strip()
@@ -127,9 +134,31 @@ def _select_canonical_trial_dir(
     return best_cand, best_children
 
 
+def collect_capx_metadata_paths(ds: DataSource, task_dirs: list[str]) -> list[str]:
+    """Collect all summaries.txt and turn_timings/trial_*.json paths for 1-RTT batch prefetching."""
+    paths: list[str] = []
+    for task_dir in task_dirs:
+        try:
+            entries = ds.list_dir(task_dir)
+        except OSError:
+            continue
+        for e in entries:
+            if not e.is_dir and e.name == "summaries.txt":
+                paths.append(e.path)
+            elif e.is_dir and e.name == "turn_timings":
+                try:
+                    for te in ds.list_dir(e.path):
+                        if not te.is_dir and TRIAL_TIMING_RE.match(te.name):
+                            paths.append(te.path)
+                except OSError:
+                    continue
+    return paths
+
+
 def parse_capx_task_dir(
     ds: DataSource,
     task_dir: str,
+    preloaded_texts: dict[str, str] | None = None,
 ) -> tuple[str, BenchmarkType, str, list[EpisodeRecord], list[str]]:
     """Parse one CaP-X task output directory.
 
@@ -146,7 +175,7 @@ def parse_capx_task_dir(
         if not e.is_dir and e.name in ("summaries.txt", "initial_prompt.txt"):
             raw_files.append(e.path)
             if e.name == "summaries.txt":
-                summaries_model = _parse_summaries_model(ds, e.path)
+                summaries_model = _parse_summaries_model(ds, e.path, preloaded_texts=preloaded_texts)
 
     # 1. Load turn_timings/trial_<seed>.json if present
     timings_by_trial: dict[int, dict[str, Any]] = {}
@@ -161,7 +190,12 @@ def parse_capx_task_dir(
                 continue
             trial_num = int(m.group(1))
             try:
-                payload = json.loads(ds.read_text(te.path))
+                raw_text = (
+                    preloaded_texts[te.path]
+                    if (preloaded_texts is not None and te.path in preloaded_texts)
+                    else ds.read_text(te.path)
+                )
+                payload = json.loads(raw_text)
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(payload, dict):

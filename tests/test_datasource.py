@@ -1,11 +1,13 @@
 """Tests for LocalDataSource and path normalization."""
 
+import io
+import tarfile
 from pathlib import Path
 
 import pytest
 
 from eval_viewer.datasource import LocalDataSource, normalize_rel_path
-from eval_viewer.datasource.ssh import parse_gnu_find_index
+from eval_viewer.datasource.ssh import extract_tar_texts, parse_gnu_find_index
 
 
 def test_normalize_rel_path():
@@ -42,3 +44,19 @@ def test_parse_gnu_find_index():
     assert "part1/seg_1/metrics.json" in by_path
     assert by_path["part1/seg_1/metrics.json"].size == 256
     assert [e.name for e in by_parent["part1/seg_1"]] == ["metrics.json"]
+
+
+def test_extract_tar_texts_and_local_batch(tmp_path: Path):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as tf:
+        payload = b'{"trial": 1, "reward": 1.0}'
+        info = tarfile.TarInfo(name="./seg/turn_timings/trial_1.json")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+
+    extracted = extract_tar_texts(buf.getvalue())
+    assert extracted == {"seg/turn_timings/trial_1.json": '{"trial": 1, "reward": 1.0}'}
+
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    ds = LocalDataSource(tmp_path)
+    assert ds.read_texts_batch(["a.txt", "missing.txt"]) == {"a.txt": "hello"}

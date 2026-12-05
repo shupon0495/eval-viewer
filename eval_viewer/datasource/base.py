@@ -65,6 +65,19 @@ class DataSource(ABC):
         """Read full UTF-8 text contents of a file."""
         return self.read_bytes(rel_path).decode(encoding, errors="replace")
 
+    def read_texts_batch(self, rel_paths: list[str], encoding: str = "utf-8") -> dict[str, str]:
+        """Read multiple text files in one logical batch (overridden by SSHDataSource for speed)."""
+        results: dict[str, str] = {}
+        for p in rel_paths:
+            norm = normalize_rel_path(p)
+            if not norm or norm in results:
+                continue
+            try:
+                results[norm] = self.read_text(norm, encoding=encoding)
+            except OSError:
+                continue
+        return results
+
     @abstractmethod
     def materialize_local(self, rel_path: str) -> Path:
         """Return a local Path for a file (zero-copy for local, cached download for remote)."""
